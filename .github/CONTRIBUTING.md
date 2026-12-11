@@ -6,6 +6,7 @@ Thanks for your interest in contributing.
 
 - Rust stable toolchain (edition 2024)
 - `cargo-nextest` for running tests (or use `cargo test`)
+- `protoc` (protobuf compiler, required by the `baml` build script)
 
 ## Before opening a PR
 
