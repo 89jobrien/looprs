@@ -2,7 +2,16 @@
 # See: embarkstudios.github.io/cargo-deny/
 
 [advisories]
-ignore = []
+ignore = [
+  # Unmaintained advisories with no patched release.
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; pulled by deprecated serde_yaml, migration tracked separately" },
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained; transitive via futures crates, no patched release" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (all versions affected); migration to jiff tracked separately" },
+  # Bundled SQLite CVE-2026-119375: fix needs rusqlite 0.41 (Rust 1.89) but
+  # workspace MSRV is pinned to 1.88.0 in Cargo.toml and CI workflows.
+  # Tracked as a follow-up MSRV bump; do not remove until rusqlite is bumped.
+  { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys bundled SQLite CVE; patched in rusqlite 0.41 which requires rustc 1.89 > MSRV 1.88 — follow-up MSRV bump tracked" },
+]
 
 [licenses]
 allow = [
