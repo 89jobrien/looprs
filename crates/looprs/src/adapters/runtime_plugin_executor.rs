@@ -6,7 +6,7 @@
 //! what a Runtime-kind manifest actually represents:
 //!
 //! - `PluginEntry.command` is interpreted as the already-running MCP server's
-//!   URL, not a subprocess argv[0]. This is consistent with
+//!   URL, not a subprocess argv\[0\]. This is consistent with
 //!   `PluginExecutionMode::Daemon` semantics: the server is expected to be
 //!   externally supervised, not launched per call the way Tool-kind's OneShot
 //!   subprocess is. See the doc comment on `PluginEntry` for the same note.
@@ -85,7 +85,7 @@ impl ManifestRuntimeBridge {
     ///
     /// `reserved_names` is the set of names already claimed by another
     /// bridge in the same composed chain — in practice, the Tool-kind
-    /// `ManifestToolExecutor`'s [`ManifestToolExecutor::registered_names`]
+    /// `ManifestToolExecutor`'s `registered_names`
     /// when both kinds are enabled. A discovered MCP tool colliding with one
     /// of these is rejected exactly like a built-in-name collision: it would
     /// otherwise dispatch to the less-trusted remote server under an
