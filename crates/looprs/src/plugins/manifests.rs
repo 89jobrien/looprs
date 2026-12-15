@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Execution entry for a manifest. The single `command` field's meaning
 /// depends on the owning manifest's `kind`:
 ///
-/// - `PluginKind::Tool`: a subprocess executable name (argv[0]), passed to
+/// - `PluginKind::Tool`: a subprocess executable name (argv\[0\]), passed to
 ///   `PluginExecutor::execute_tool` and launched per call
 ///   (`ManifestToolExecutor`).
 /// - `PluginKind::Runtime`: the URL of an already-running MCP server,

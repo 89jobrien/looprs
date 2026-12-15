@@ -18,7 +18,9 @@ use crate::system_monitor::SystemMonitor;
 use crate::tools::{
     DefaultToolExecutor, ToolContext, ToolExecutor, get_tool_definitions, merge_tool_definitions,
 };
+use futures::StreamExt as _;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 
 const TOOL_PREVIEW_LEN: usize = 60;
@@ -61,6 +63,48 @@ pub struct RuntimeSettings {
     pub max_tokens_override: Option<u32>,
     /// Filesystem permission mode used by tool execution.
     pub fs_mode: FsMode,
+    /// Upper bound on parallel tool dispatch fan-out.
+    pub max_parallel: usize,
+}
+
+impl RuntimeSettings {
+    /// Construct with explicit defaults and filesystem mode.
+    ///
+    /// Prefer this constructor (or struct update syntax with
+    /// `..Default::default()`) over exhaustive struct literals: fields
+    /// such as `max_parallel` have been added over time, and literals
+    /// break downstream when they do.
+    pub fn new(defaults: DefaultsConfig, fs_mode: FsMode) -> Self {
+        Self {
+            defaults,
+            max_tokens_override: None,
+            fs_mode,
+            max_parallel: 1,
+        }
+    }
+
+    /// Builder-style setter for the parallel dispatch fan-out bound.
+    pub fn with_max_parallel(mut self, max_parallel: usize) -> Self {
+        self.max_parallel = max_parallel;
+        self
+    }
+}
+
+/// A tool call queued for dispatch in the current turn.
+struct PendingToolCall {
+    position: usize,
+    id: crate::types::ToolId,
+    name: crate::types::ToolName,
+    input: serde_json::Value,
+}
+
+/// The result of executing one queued tool call.
+struct ToolCallOutcome {
+    position: usize,
+    id: crate::types::ToolId,
+    name: crate::types::ToolName,
+    input: serde_json::Value,
+    result: Result<String, crate::tools::ToolError>,
 }
 
 /// Primary orchestrator for provider inference, tools, rules, and hooks.
@@ -77,7 +121,7 @@ pub struct Agent {
     pending_metadata: HashMap<String, String>,
     session_logger: Option<Box<dyn SessionStore>>,
     output: Box<dyn UserOutput>,
-    tool_executor: Box<dyn ToolExecutor>,
+    tool_executor: Arc<dyn ToolExecutor>,
     extra_tool_definitions: Vec<ToolDefinition>,
     models_config: Option<ModelsConfig>,
     system_monitor: SystemMonitor,
@@ -119,7 +163,7 @@ impl Agent {
             pending_metadata: HashMap::new(),
             session_logger,
             output,
-            tool_executor: Box::new(DefaultToolExecutor),
+            tool_executor: Arc::new(DefaultToolExecutor),
             extra_tool_definitions: Vec::new(),
             models_config: ModelsConfig::load().ok(),
             system_monitor: SystemMonitor::new(),
@@ -138,7 +182,7 @@ impl Agent {
     /// Replace the tool executor. Inject a stub in tests to avoid real
     /// filesystem or subprocess side effects.
     pub fn with_tool_executor(mut self, executor: Box<dyn ToolExecutor>) -> Self {
-        self.tool_executor = executor;
+        self.tool_executor = Arc::from(executor);
         self
     }
 
@@ -478,30 +522,92 @@ impl Agent {
         Ok(())
     }
 
-    // TODO(feature-idea-11): Implement bounded parallel agent dispatch.
-    // AgentsConfig.max_parallel is loaded but the orchestration strategy is
-    // hardcoded "sequential" here. To support parallel dispatch:
-    //   1. Collect independent sub-tasks from the current turn (tool calls with
-    //      no data dependency on each other).
-    //   2. Spawn up to `self.runtime.config.agents.max_parallel` tasks via
-    //      `tokio::task::JoinSet`, one per sub-agent.
-    //   3. Collect results and merge into a single `InferenceResponse`.
-    //   4. Guard with `agents.orchestration = "parallel"` config flag so
-    //      sequential remains the default.
-    //
-    // Blocked by: stable AgentBuilder and AgentRuntime Clone impls.
+    /// Process one executed tool call: capture the observation, fire
+    /// PostToolUse/OnError lifecycle events and hooks, log the result,
+    /// and queue the truncated result block. Sequential dispatch calls
+    /// this immediately after each execution; parallel dispatch calls
+    /// it in position order after collection.
+    async fn process_tool_outcome(
+        &mut self,
+        outcome: ToolCallOutcome,
+        tool_results: &mut Vec<ContentBlock>,
+    ) {
+        let ToolCallOutcome {
+            id,
+            name,
+            input,
+            result,
+            ..
+        } = outcome;
+
+        let tool_is_error = result.is_err();
+
+        let raw_content = match result {
+            Ok(ref output) => {
+                self.output.tool_ok();
+                // Capture observation
+                self.observations.capture(
+                    name.as_str().to_string(),
+                    input.clone(),
+                    output.clone(),
+                    Some(id.clone()),
+                );
+                // Fire PostToolUse event on success
+                let event_ctx = EventContext::new()
+                    .with_tool_name(name.as_str().to_string())
+                    .with_tool_output(output.clone());
+                self.events.fire(Event::PostToolUse, &event_ctx);
+                self.execute_hooks_for_event(&Event::PostToolUse, &event_ctx);
+                output.clone()
+            }
+            Err(e) => {
+                let err_msg = format!("error: {e}");
+                self.output.tool_err(&err_msg);
+                self.system_monitor.record_error();
+                // Fire OnError event
+                let event_ctx = EventContext::new()
+                    .with_tool_name(name.as_str().to_string())
+                    .with_error(err_msg.clone());
+                self.events.fire(Event::OnError, &event_ctx);
+                self.execute_hooks_for_event(&Event::OnError, &event_ctx);
+                self.maybe_score(crate::scorer::ScoreTrigger::OnError).await;
+                err_msg
+            }
+        };
+
+        if let Some(ref mut logger) = self.session_logger {
+            let provider_name = self.provider.name().to_string();
+            let _ = logger.log(SessionEvent::ToolResult {
+                tool_use_id: id.to_string(),
+                output: raw_content.clone(),
+                is_error: tool_is_error,
+                provider: provider_name,
+            });
+        }
+
+        let content = truncate_tool_result_for_context(&raw_content);
+
+        tool_results.push(ContentBlock::ToolResult {
+            tool_use_id: id.clone(),
+            content,
+        });
+    }
+
     /// Run one full agent turn (inference plus any requested tool loop).
     pub async fn run_turn(&mut self) -> Result<(), AgentError> {
         let delegated_agent = self.pending_metadata.get("orchestration.agent").cloned();
+        let orchestration_strategy = self
+            .pending_metadata
+            .get("orchestration.strategy")
+            .cloned()
+            .unwrap_or_else(|| "sequential".to_string());
         if let Some(agent_name) = delegated_agent.clone() {
-            let strategy = self
-                .pending_metadata
-                .get("orchestration.strategy")
-                .cloned()
-                .unwrap_or_else(|| "sequential".to_string());
             let event_ctx = EventContext::new()
                 .with_tool_name(agent_name)
-                .with_metadata("orchestration.strategy".to_string(), strategy)
+                .with_metadata(
+                    "orchestration.strategy".to_string(),
+                    orchestration_strategy.clone(),
+                )
                 .with_metadata("orchestration.mode".to_string(), "delegated".to_string());
             self.events.fire(Event::DelegationStart, &event_ctx);
             self.execute_hooks_for_event(&Event::DelegationStart, &event_ctx);
@@ -648,6 +754,7 @@ impl Agent {
 
             let mut tool_results = Vec::new();
             let assistant_message = self.messages.last().expect("assistant message just pushed");
+            let mut pending_calls = Vec::new();
 
             for idx in tool_indices {
                 let ContentBlock::ToolUse { id, name, input } = &assistant_message.content[idx]
@@ -684,60 +791,70 @@ impl Agent {
                     .await;
                 }
 
-                let result = self
-                    .tool_executor
-                    .execute(name.as_str(), input, &self.tool_ctx);
-                let tool_is_error = result.is_err();
-
-                let raw_content = match result {
-                    Ok(ref output) => {
-                        self.output.tool_ok();
-                        // Capture observation
-                        self.observations.capture(
-                            name.as_str().to_string(),
-                            input.clone(),
-                            output.clone(),
-                            Some(id.clone()),
-                        );
-                        // Fire PostToolUse event on success
-                        let event_ctx = EventContext::new()
-                            .with_tool_name(name.as_str().to_string())
-                            .with_tool_output(output.clone());
-                        self.events.fire(Event::PostToolUse, &event_ctx);
-                        self.execute_hooks_for_event(&Event::PostToolUse, &event_ctx);
-                        output.clone()
-                    }
-                    Err(e) => {
-                        let err_msg = format!("error: {e}");
-                        self.output.tool_err(&err_msg);
-                        self.system_monitor.record_error();
-                        // Fire OnError event
-                        let event_ctx = EventContext::new()
-                            .with_tool_name(name.as_str().to_string())
-                            .with_error(err_msg.clone());
-                        self.events.fire(Event::OnError, &event_ctx);
-                        self.execute_hooks_for_event(&Event::OnError, &event_ctx);
-                        self.maybe_score(crate::scorer::ScoreTrigger::OnError).await;
-                        err_msg
-                    }
-                };
-
-                if let Some(ref mut logger) = self.session_logger {
-                    let provider_name = self.provider.name().to_string();
-                    let _ = logger.log(SessionEvent::ToolResult {
-                        tool_use_id: id.to_string(),
-                        output: raw_content.clone(),
-                        is_error: tool_is_error,
-                        provider: provider_name,
-                    });
-                }
-
-                let content = truncate_tool_result_for_context(&raw_content);
-
-                tool_results.push(ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content,
+                pending_calls.push(PendingToolCall {
+                    position: idx,
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
                 });
+            }
+
+            let parallel_enabled = orchestration_strategy.eq_ignore_ascii_case("parallel")
+                && self.runtime.max_parallel > 1
+                && pending_calls.len() > 1
+                && pending_calls
+                    .iter()
+                    .all(|call| crate::tools::is_read_only_tool_name(call.name.as_str()));
+
+            if parallel_enabled {
+                let max_parallel = self.runtime.max_parallel.max(1).min(pending_calls.len());
+                let executor = Arc::clone(&self.tool_executor);
+                let tool_ctx = self.tool_ctx.clone();
+
+                let mut outcomes = futures::stream::iter(pending_calls)
+                    .map(|call| {
+                        let executor = Arc::clone(&executor);
+                        let tool_ctx = tool_ctx.clone();
+                        async move {
+                            let name = call.name.clone();
+                            let input = call.input.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                executor.execute(name.as_str(), &input, &tool_ctx)
+                            })
+                            .await
+                            .map_err(|e| crate::tools::ToolError::CommandFailed(e.to_string()))
+                            .and_then(|r| r);
+
+                            ToolCallOutcome {
+                                position: call.position,
+                                id: call.id,
+                                name: call.name,
+                                input: call.input,
+                                result,
+                            }
+                        }
+                    })
+                    .buffer_unordered(max_parallel)
+                    .collect::<Vec<_>>()
+                    .await;
+                outcomes.sort_by_key(|outcome| outcome.position);
+                for outcome in outcomes {
+                    self.process_tool_outcome(outcome, &mut tool_results).await;
+                }
+            } else {
+                for call in pending_calls {
+                    let result =
+                        self.tool_executor
+                            .execute(call.name.as_str(), &call.input, &self.tool_ctx);
+                    let outcome = ToolCallOutcome {
+                        position: call.position,
+                        id: call.id,
+                        name: call.name,
+                        input: call.input,
+                        result,
+                    };
+                    self.process_tool_outcome(outcome, &mut tool_results).await;
+                }
             }
 
             self.messages.push(Message::tool_results(tool_results));
@@ -747,14 +864,14 @@ impl Agent {
                 && app_cfg.pipeline.enabled
             {
                 let snapshot = self.messages.clone();
-                let report = crate::pipeline::PipelineRunner::run_checks(&app_cfg.pipeline.checks);
+                let report = crate::pipeline::PipelineRunner::run(&app_cfg.pipeline);
                 let failures: Vec<String> = report
                     .steps
                     .iter()
                     .filter(|s| !s.success)
                     .map(|s| s.step.clone())
                     .collect();
-                if !failures.is_empty() {
+                if crate::pipeline::PipelineRunner::should_block(&app_cfg.pipeline, &report) {
                     if app_cfg.pipeline.auto_revert {
                         self.messages = snapshot;
                     }
@@ -867,12 +984,48 @@ mod tests {
 
     use crate::adapters::NullOutput;
     use crate::providers::{InferenceResponse, Usage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Mock provider for testing
     struct MockProvider {
         model: crate::types::ModelId,
         responses: Vec<InferenceResponse>,
         call_count: std::sync::Arc<std::sync::Mutex<usize>>,
+    }
+
+    struct TrackingExecutor {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        delay_ms: u64,
+    }
+
+    impl ToolExecutor for TrackingExecutor {
+        fn execute(
+            &self,
+            _name: &str,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<String, crate::tools::ToolError> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+
+            loop {
+                let seen = self.max_active.load(Ordering::SeqCst);
+                if now <= seen {
+                    break;
+                }
+                if self
+                    .max_active
+                    .compare_exchange(seen, now, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok("ok".to_string())
+        }
     }
 
     /// Convenience wrapper: creates an Agent with NullOutput so tests don't
@@ -1212,6 +1365,75 @@ actions:
             other => panic!("expected Text block, got {other:?}"),
         };
         assert_eq!(text, "streamed response");
+    }
+
+    #[tokio::test]
+    async fn run_turn_parallel_orchestration_dispatches_tool_calls_concurrently() {
+        use crate::types::{ToolId, ToolName};
+
+        let provider = MockProvider::new(vec![
+            InferenceResponse {
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: ToolId::new("call_1"),
+                        name: ToolName::new("read"),
+                        input: serde_json::json!({"path": "a"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: ToolId::new("call_2"),
+                        name: ToolName::new("read"),
+                        input: serde_json::json!({"path": "b"}),
+                    },
+                ],
+                stop_reason: "tool_use".to_string(),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            },
+            InferenceResponse {
+                content: vec![ContentBlock::Text {
+                    text: "done".to_string(),
+                }],
+                stop_reason: "end_turn".to_string(),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            },
+        ]);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let executor = TrackingExecutor {
+            active: Arc::clone(&active),
+            max_active: Arc::clone(&max_active),
+            delay_ms: 50,
+        };
+
+        let mut agent = Agent::new_with_runtime(
+            Box::new(provider),
+            RuntimeSettings {
+                max_parallel: 2,
+                ..RuntimeSettings::default()
+            },
+            FileRefPolicy::default(),
+            None,
+            Box::new(NullOutput),
+        )
+        .unwrap()
+        .with_tool_executor(Box::new(executor));
+
+        let mut metadata = HashMap::new();
+        metadata.insert("orchestration.strategy".to_string(), "parallel".to_string());
+        agent.set_turn_metadata(metadata);
+        agent.add_user_message("run tools");
+        agent.run_turn().await.unwrap();
+
+        assert!(
+            max_active.load(Ordering::SeqCst) >= 2,
+            "expected concurrent tool dispatch"
+        );
     }
 
     #[test]

@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 
+/// Build a `git` command that discovers the repository from the current
+/// directory, ignoring GIT_* variables leaked by a parent git-hook process
+/// (hooks export GIT_DIR/GIT_WORK_TREE, which would otherwise point every
+/// command at the hook's repo instead of the cwd repo).
+pub(crate) fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 /// Git repository state for session-start context.
 ///
 /// All counts are best-effort: any failed `git` invocation degrades to a
@@ -25,9 +44,9 @@ pub fn collect() -> GitInfo {
     }
 }
 
-fn branch_name() -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+pub(crate) fn branch_name() -> Option<String> {
+    let out = git_command()
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .output()
         .ok()?;
     if out.status.success() {
@@ -43,7 +62,7 @@ fn branch_name() -> Option<String> {
 }
 
 fn commits_ahead() -> u32 {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["rev-list", "--count", "@{u}..HEAD"])
         .output();
     match out {
@@ -56,7 +75,7 @@ fn commits_ahead() -> u32 {
 }
 
 fn changed_files() -> (u32, u32) {
-    let out = Command::new("git").args(["status", "--porcelain"]).output();
+    let out = git_command().args(["status", "--porcelain"]).output();
     match out {
         Ok(o) if o.status.success() => parse_porcelain(&String::from_utf8_lossy(&o.stdout)),
         _ => (0, 0),
