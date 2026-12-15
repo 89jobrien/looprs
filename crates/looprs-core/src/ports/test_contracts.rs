@@ -325,18 +325,32 @@ pub async fn assert_inference_provider_live_contract(
         .expect("live contract tool-use inference must succeed");
     assert_valid_usage(&tool_response, "tool-use");
 
-    let tool_ids = tool_response
+    let tool_uses: Vec<_> = tool_response
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            ContentBlock::ToolUse { id, name, input } => {
+                Some((id.clone(), name.clone(), input.clone()))
+            }
             _ => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     assert!(
-        !tool_ids.is_empty(),
+        !tool_uses.is_empty(),
         "live contract tool-use response must contain a tool call"
     );
+    for (id, name, input) in &tool_uses {
+        assert_eq!(
+            name.as_str(),
+            "get_weather",
+            "tool call {id} must target the advertised get_weather tool"
+        );
+        assert!(
+            input.get("city").is_some_and(|city| city.is_string()),
+            "tool call {id} must carry a string city argument, got: {input}"
+        );
+    }
+    let tool_ids = tool_uses.into_iter().map(|(id, ..)| id).collect::<Vec<_>>();
 
     let tool_results = tool_ids
         .into_iter()
