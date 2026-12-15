@@ -198,6 +198,14 @@ pub enum Tool {
     Bash,
 }
 
+/// Whether a tool dispatched by name is safe to execute concurrently
+/// with other tool calls. Only direct read-only built-ins qualify;
+/// mutating built-ins and unknown/plugin/MCP tools are treated as
+/// mutating (sequential dispatch).
+pub fn is_read_only_tool_name(name: &str) -> bool {
+    Tool::from_name(name).is_some_and(Tool::is_read_only)
+}
+
 impl Tool {
     const ALL: [Tool; 7] = [
         Tool::Read,
@@ -233,6 +241,12 @@ impl Tool {
             "bash" => Some(Tool::Bash),
             _ => None,
         }
+    }
+
+    /// Whether this tool only reads state (safe for parallel dispatch).
+    /// `Nu` and `Bash` execute arbitrary commands and are never read-only.
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Tool::Read | Tool::Glob | Tool::Grep)
     }
 
     pub fn definition(&self) -> ToolDefinition {

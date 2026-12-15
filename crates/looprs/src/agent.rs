@@ -67,6 +67,46 @@ pub struct RuntimeSettings {
     pub max_parallel: usize,
 }
 
+impl RuntimeSettings {
+    /// Construct with explicit defaults and filesystem mode.
+    ///
+    /// Prefer this constructor (or struct update syntax with
+    /// `..Default::default()`) over exhaustive struct literals: fields
+    /// such as `max_parallel` have been added over time, and literals
+    /// break downstream when they do.
+    pub fn new(defaults: DefaultsConfig, fs_mode: FsMode) -> Self {
+        Self {
+            defaults,
+            max_tokens_override: None,
+            fs_mode,
+            max_parallel: 1,
+        }
+    }
+
+    /// Builder-style setter for the parallel dispatch fan-out bound.
+    pub fn with_max_parallel(mut self, max_parallel: usize) -> Self {
+        self.max_parallel = max_parallel;
+        self
+    }
+}
+
+/// A tool call queued for dispatch in the current turn.
+struct PendingToolCall {
+    position: usize,
+    id: crate::types::ToolId,
+    name: crate::types::ToolName,
+    input: serde_json::Value,
+}
+
+/// The result of executing one queued tool call.
+struct ToolCallOutcome {
+    position: usize,
+    id: crate::types::ToolId,
+    name: crate::types::ToolName,
+    input: serde_json::Value,
+    result: Result<String, crate::tools::ToolError>,
+}
+
 /// Primary orchestrator for provider inference, tools, rules, and hooks.
 pub struct Agent {
     provider: Box<dyn LLMProvider>,
@@ -482,6 +522,77 @@ impl Agent {
         Ok(())
     }
 
+    /// Process one executed tool call: capture the observation, fire
+    /// PostToolUse/OnError lifecycle events and hooks, log the result,
+    /// and queue the truncated result block. Sequential dispatch calls
+    /// this immediately after each execution; parallel dispatch calls
+    /// it in position order after collection.
+    async fn process_tool_outcome(
+        &mut self,
+        outcome: ToolCallOutcome,
+        tool_results: &mut Vec<ContentBlock>,
+    ) {
+        let ToolCallOutcome {
+            id,
+            name,
+            input,
+            result,
+            ..
+        } = outcome;
+
+        let tool_is_error = result.is_err();
+
+        let raw_content = match result {
+            Ok(ref output) => {
+                self.output.tool_ok();
+                // Capture observation
+                self.observations.capture(
+                    name.as_str().to_string(),
+                    input.clone(),
+                    output.clone(),
+                    Some(id.clone()),
+                );
+                // Fire PostToolUse event on success
+                let event_ctx = EventContext::new()
+                    .with_tool_name(name.as_str().to_string())
+                    .with_tool_output(output.clone());
+                self.events.fire(Event::PostToolUse, &event_ctx);
+                self.execute_hooks_for_event(&Event::PostToolUse, &event_ctx);
+                output.clone()
+            }
+            Err(e) => {
+                let err_msg = format!("error: {e}");
+                self.output.tool_err(&err_msg);
+                self.system_monitor.record_error();
+                // Fire OnError event
+                let event_ctx = EventContext::new()
+                    .with_tool_name(name.as_str().to_string())
+                    .with_error(err_msg.clone());
+                self.events.fire(Event::OnError, &event_ctx);
+                self.execute_hooks_for_event(&Event::OnError, &event_ctx);
+                self.maybe_score(crate::scorer::ScoreTrigger::OnError).await;
+                err_msg
+            }
+        };
+
+        if let Some(ref mut logger) = self.session_logger {
+            let provider_name = self.provider.name().to_string();
+            let _ = logger.log(SessionEvent::ToolResult {
+                tool_use_id: id.to_string(),
+                output: raw_content.clone(),
+                is_error: tool_is_error,
+                provider: provider_name,
+            });
+        }
+
+        let content = truncate_tool_result_for_context(&raw_content);
+
+        tool_results.push(ContentBlock::ToolResult {
+            tool_use_id: id.clone(),
+            content,
+        });
+    }
+
     /// Run one full agent turn (inference plus any requested tool loop).
     pub async fn run_turn(&mut self) -> Result<(), AgentError> {
         let delegated_agent = self.pending_metadata.get("orchestration.agent").cloned();
@@ -641,21 +752,6 @@ impl Agent {
                 break;
             }
 
-            struct PendingToolCall {
-                position: usize,
-                id: crate::types::ToolId,
-                name: crate::types::ToolName,
-                input: serde_json::Value,
-            }
-
-            struct ToolCallOutcome {
-                position: usize,
-                id: crate::types::ToolId,
-                name: crate::types::ToolName,
-                input: serde_json::Value,
-                result: Result<String, crate::tools::ToolError>,
-            }
-
             let mut tool_results = Vec::new();
             let assistant_message = self.messages.last().expect("assistant message just pushed");
             let mut pending_calls = Vec::new();
@@ -705,14 +801,17 @@ impl Agent {
 
             let parallel_enabled = orchestration_strategy.eq_ignore_ascii_case("parallel")
                 && self.runtime.max_parallel > 1
-                && pending_calls.len() > 1;
+                && pending_calls.len() > 1
+                && pending_calls
+                    .iter()
+                    .all(|call| crate::tools::is_read_only_tool_name(call.name.as_str()));
 
-            let mut outcomes = if parallel_enabled {
+            if parallel_enabled {
                 let max_parallel = self.runtime.max_parallel.max(1).min(pending_calls.len());
                 let executor = Arc::clone(&self.tool_executor);
                 let tool_ctx = self.tool_ctx.clone();
 
-                futures::stream::iter(pending_calls)
+                let mut outcomes = futures::stream::iter(pending_calls)
                     .map(|call| {
                         let executor = Arc::clone(&executor);
                         let tool_ctx = tool_ctx.clone();
@@ -737,89 +836,25 @@ impl Agent {
                     })
                     .buffer_unordered(max_parallel)
                     .collect::<Vec<_>>()
-                    .await
-            } else {
-                pending_calls
-                    .into_iter()
-                    .map(|call| {
-                        let result = self.tool_executor.execute(
-                            call.name.as_str(),
-                            &call.input,
-                            &self.tool_ctx,
-                        );
-                        ToolCallOutcome {
-                            position: call.position,
-                            id: call.id,
-                            name: call.name,
-                            input: call.input,
-                            result,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            };
-
-            outcomes.sort_by_key(|outcome| outcome.position);
-
-            for outcome in outcomes {
-                let ToolCallOutcome {
-                    id,
-                    name,
-                    input,
-                    result,
-                    ..
-                } = outcome;
-
-                let tool_is_error = result.is_err();
-
-                let raw_content = match result {
-                    Ok(ref output) => {
-                        self.output.tool_ok();
-                        // Capture observation
-                        self.observations.capture(
-                            name.as_str().to_string(),
-                            input.clone(),
-                            output.clone(),
-                            Some(id.clone()),
-                        );
-                        // Fire PostToolUse event on success
-                        let event_ctx = EventContext::new()
-                            .with_tool_name(name.as_str().to_string())
-                            .with_tool_output(output.clone());
-                        self.events.fire(Event::PostToolUse, &event_ctx);
-                        self.execute_hooks_for_event(&Event::PostToolUse, &event_ctx);
-                        output.clone()
-                    }
-                    Err(e) => {
-                        let err_msg = format!("error: {e}");
-                        self.output.tool_err(&err_msg);
-                        self.system_monitor.record_error();
-                        // Fire OnError event
-                        let event_ctx = EventContext::new()
-                            .with_tool_name(name.as_str().to_string())
-                            .with_error(err_msg.clone());
-                        self.events.fire(Event::OnError, &event_ctx);
-                        self.execute_hooks_for_event(&Event::OnError, &event_ctx);
-                        self.maybe_score(crate::scorer::ScoreTrigger::OnError).await;
-                        err_msg
-                    }
-                };
-
-                if let Some(ref mut logger) = self.session_logger {
-                    let provider_name = self.provider.name().to_string();
-                    let _ = logger.log(SessionEvent::ToolResult {
-                        tool_use_id: id.to_string(),
-                        output: raw_content.clone(),
-                        is_error: tool_is_error,
-                        provider: provider_name,
-                    });
+                    .await;
+                outcomes.sort_by_key(|outcome| outcome.position);
+                for outcome in outcomes {
+                    self.process_tool_outcome(outcome, &mut tool_results).await;
                 }
-
-                let content = truncate_tool_result_for_context(&raw_content);
-
-                tool_results.push(ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content,
-                });
+            } else {
+                for call in pending_calls {
+                    let result =
+                        self.tool_executor
+                            .execute(call.name.as_str(), &call.input, &self.tool_ctx);
+                    let outcome = ToolCallOutcome {
+                        position: call.position,
+                        id: call.id,
+                        name: call.name,
+                        input: call.input,
+                        result,
+                    };
+                    self.process_tool_outcome(outcome, &mut tool_results).await;
+                }
             }
 
             self.messages.push(Message::tool_results(tool_results));
