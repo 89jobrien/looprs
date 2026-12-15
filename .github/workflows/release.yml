@@ -96,9 +96,8 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           latest=$(tail -n 1 .health-history.jsonl)
-          if ! jq -e --arg version "$VERSION" --arg sha "$GITHUB_SHA" '
+          if ! jq -e --arg version "$VERSION" '
             .version == $version
-            and .commit == $sha
             and .versions_consistent == true
             and .tests.failed == 0
             and .clippy.errors == 0
@@ -106,15 +105,29 @@ jobs:
             and .coverage <= 100
           ' <<< "$latest"; then
             echo "Latest health history entry is not a valid measurement for release ${VERSION}." >&2
-            echo "Refresh with taskit health check --with-coverage --update, then append the baseline stamped with this commit: jq -c --arg commit \"\$GITHUB_SHA\" '. + {commit: \$commit}' .health-baseline.json >> .health-history.jsonl" >&2
+            echo "Refresh with taskit health check --with-coverage --update and append the baseline before release." >&2
             exit 1
           fi
           jq -S . .health-baseline.json > /tmp/health-baseline.json
-          jq -S 'del(.commit)' <<< "$latest" > /tmp/health-history-latest.json
+          jq -S . <<< "$latest" > /tmp/health-history-latest.json
           if ! cmp -s /tmp/health-baseline.json /tmp/health-history-latest.json; then
             echo ".health-baseline.json does not match the latest persisted health history entry." >&2
             exit 1
           fi
+          # Bind the measurement to this exact commit: regenerate health on
+          # the checked-out tree (untracked) and compare the stable fields
+          # against the tracked baseline. Coverage/date/duration/version
+          # fields are excluded (regeneration runs without coverage
+          # collection and may use a different taskit build).
+          cp /tmp/health-baseline.json /tmp/health-tracked.json
+          taskit health check --update
+          jq -S 'del(.coverage, .date, .ci_duration_ms, .version)' /tmp/health-tracked.json > /tmp/health-tracked-stable.json
+          jq -S 'del(.coverage, .date, .ci_duration_ms, .version)' .health-baseline.json > /tmp/health-fresh-stable.json
+          if ! cmp -s /tmp/health-tracked-stable.json /tmp/health-fresh-stable.json; then
+            echo "Tracked health baseline does not match a fresh measurement on this commit; refresh with taskit health check --with-coverage --update and append the baseline before release." >&2
+            exit 1
+          fi
+          cp /tmp/health-tracked.json .health-baseline.json
           cp .health-baseline.json release-health.json
           cp .health-history.jsonl release-health-history.jsonl
       - name: Run release gates

@@ -36,11 +36,30 @@ pub(crate) fn models_gist_url() -> String {
     })
 }
 
-/// Clear a provider's stored model override so the provider's default
-/// model applies (other per-provider settings are preserved).
-fn clear_model_override(settings: &mut Option<ProviderSettings>) {
-    if let Some(s) = settings {
-        s.model = None;
+/// Reset a provider's stored model override on (re)selection in the menu.
+///
+/// Selecting a provider means "use its default model". When a global
+/// `defaults.model` is configured it would otherwise be inherited via
+/// merged_settings — possibly naming another provider's model — so pin
+/// this provider's explicit default. Without a global default, clearing
+/// the override lets the provider constructor's own default apply.
+/// Other per-provider settings are preserved.
+fn reset_model_to_provider_default(
+    settings: &mut Option<ProviderSettings>,
+    provider_default: &str,
+    global_default_model: Option<&str>,
+) {
+    let model = global_default_model.map(|_| provider_default.to_string());
+    match settings {
+        Some(s) => s.model = model,
+        None => {
+            if model.is_some() {
+                *settings = Some(ProviderSettings {
+                    model,
+                    ..Default::default()
+                });
+            }
+        }
     }
 }
 
@@ -63,16 +82,24 @@ pub(crate) fn run_provider_menu() -> Result<()> {
 
     let mut config = ProviderConfig::load().unwrap_or_default();
 
+    let global_default_model = config.defaults.as_ref().and_then(|d| d.model.clone());
+
     match index {
         0 => {
             config.provider = Some("anthropic".to_string());
-            // Selecting a provider means "use its default model": drop any
-            // stale per-provider model override from previous sessions.
-            clear_model_override(&mut config.anthropic);
+            reset_model_to_provider_default(
+                &mut config.anthropic,
+                looprs::ModelId::claude_opus().as_str(),
+                global_default_model.as_deref(),
+            );
         }
         1 => {
             config.provider = Some("openai".to_string());
-            clear_model_override(&mut config.openai);
+            reset_model_to_provider_default(
+                &mut config.openai,
+                looprs::ModelId::gpt_5_mini().as_str(),
+                global_default_model.as_deref(),
+            );
         }
         2 => {
             let models = list_ollama_models();
