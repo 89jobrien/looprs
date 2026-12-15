@@ -385,15 +385,18 @@ mod tests {
         let _lock = test_lock();
         let tmp = TempDir::new().unwrap();
         let _guard = DirGuard::change_to(tmp.path());
+        // git_command() scrubs GIT_* vars leaked by a parent git hook
+        // (pre-push exports GIT_DIR pointing at the real repo, which
+        // would make checkout -b collide with existing branches).
         assert!(
-            std::process::Command::new("git")
+            crate::git_info::git_command()
                 .args(["init", "--quiet"])
                 .status()
                 .unwrap()
                 .success()
         );
         assert!(
-            std::process::Command::new("git")
+            crate::git_info::git_command()
                 .args(["checkout", "--quiet", "-b", "feature/hook-conditions"])
                 .status()
                 .unwrap()

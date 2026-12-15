@@ -118,12 +118,9 @@ fn add_paths(
 
 // qual:allow(iosp) reason: "I/O boundary — runs git diff"
 fn git_diff_files(repo_root: &Path) -> Vec<PathBuf> {
-    let output = Command::new("git")
+    let output = crate::git_info::git_command()
         .args(["diff", "--name-only"])
         .current_dir(repo_root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .output();
     let Ok(output) = output else {
         return Vec::new();
@@ -136,12 +133,9 @@ fn git_diff_files(repo_root: &Path) -> Vec<PathBuf> {
 
 // qual:allow(iosp) reason: "I/O boundary — runs git status"
 fn git_status_files(repo_root: &Path) -> Vec<PathBuf> {
-    let output = Command::new("git")
+    let output = crate::git_info::git_command()
         .args(["status", "--porcelain"])
         .current_dir(repo_root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .output();
     let Ok(output) = output else {
         return Vec::new();
@@ -269,15 +263,11 @@ fn sort_unique_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn run_git(repo_root: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = crate::git_info::git_command()
             .args(args)
             .current_dir(repo_root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
