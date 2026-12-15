@@ -96,8 +96,9 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           latest=$(tail -n 1 .health-history.jsonl)
-          if ! jq -e --arg version "$VERSION" '
+          if ! jq -e --arg version "$VERSION" --arg sha "$GITHUB_SHA" '
             .version == $version
+            and .commit == $sha
             and .versions_consistent == true
             and .tests.failed == 0
             and .clippy.errors == 0
@@ -105,11 +106,11 @@ jobs:
             and .coverage <= 100
           ' <<< "$latest"; then
             echo "Latest health history entry is not a valid measurement for release ${VERSION}." >&2
-            echo "Refresh with taskit health check --with-coverage --update and append the baseline before release." >&2
+            echo "Refresh with taskit health check --with-coverage --update, then append the baseline stamped with this commit: jq -c --arg commit \"\$GITHUB_SHA\" '. + {commit: \$commit}' .health-baseline.json >> .health-history.jsonl" >&2
             exit 1
           fi
           jq -S . .health-baseline.json > /tmp/health-baseline.json
-          jq -S . <<< "$latest" > /tmp/health-history-latest.json
+          jq -S 'del(.commit)' <<< "$latest" > /tmp/health-history-latest.json
           if ! cmp -s /tmp/health-baseline.json /tmp/health-history-latest.json; then
             echo ".health-baseline.json does not match the latest persisted health history entry." >&2
             exit 1
