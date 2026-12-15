@@ -36,6 +36,14 @@ pub(crate) fn models_gist_url() -> String {
     })
 }
 
+/// Clear a provider's stored model override so the provider's default
+/// model applies (other per-provider settings are preserved).
+fn clear_model_override(settings: &mut Option<ProviderSettings>) {
+    if let Some(s) = settings {
+        s.model = None;
+    }
+}
+
 /// Interactive `looprs provider` entrypoint: pick a provider, and for
 /// `local` also pick an installed Ollama model, then persist the choice
 /// to `.looprs/provider.json`.
@@ -56,8 +64,16 @@ pub(crate) fn run_provider_menu() -> Result<()> {
     let mut config = ProviderConfig::load().unwrap_or_default();
 
     match index {
-        0 => config.provider = Some("anthropic".to_string()),
-        1 => config.provider = Some("openai".to_string()),
+        0 => {
+            config.provider = Some("anthropic".to_string());
+            // Selecting a provider means "use its default model": drop any
+            // stale per-provider model override from previous sessions.
+            clear_model_override(&mut config.anthropic);
+        }
+        1 => {
+            config.provider = Some("openai".to_string());
+            clear_model_override(&mut config.openai);
+        }
         2 => {
             let models = list_ollama_models();
             if models.is_empty() {
